@@ -11,6 +11,7 @@
  */
 (function () {
   "use strict";
+  window.__DEMO_MODE__ = true;
 
   const NOW = Date.now() / 1000;
   const LOCAL_KEY = "jinghong.demo.v1";
@@ -538,6 +539,19 @@
       allow_direct_egress_fallback: false,
       block_heavy_media_default: true,
     },
+    vaultEntries: [
+      { id: "vault_demo1", site: "chat.together.ai", kind: "account", label: "Chat 站点账号", account: "aaffdiwc@hotmail.com", note: "Clerk 单会话模式", status: "active", source: "agent", created_at: NOW - 86400, updated_at: NOW - 600, last_used_at: 0 },
+      { id: "vault_demo2", site: "api.together.ai", kind: "api_key", label: "API Key · 主账号", account: "key_live_3f9a", note: "与站点账号两套体系", status: "active", source: "manual", created_at: NOW - 172800, updated_at: NOW - 86400, last_used_at: 0 },
+      { id: "vault_demo3", site: "icloud.com", kind: "account", label: "iCloud 隐藏邮箱", account: "alias+reg41@icloud.com", note: "别名池剩余 41", status: "review", source: "agent", created_at: NOW - 259200, updated_at: NOW - 259200, last_used_at: 0 },
+    ],
+    documents: [
+      { id: "doc_demo1", site: "chat.together.ai", title: "sign/auth-token 参数还原", summary: "签名由时间戳、路径与固定盐拼接后 SHA-256", body_md: "## 签名参数构成\n\n请求头 `x-sign` 由三部分组成。\n\n## 依赖凭据\n\n- cred_8f21a\n", tags: ["sign"], version: 3, confidence: "high", source_run_id: "run_demo_sign", created_at: NOW - 86400, updated_at: NOW - 3600 },
+      { id: "doc_demo2", site: "chat.together.ai", title: "注册链路与验证码策略", summary: "6 位数字码，非点击链接", body_md: "## 注册\n\n邮箱验证码为 6 位数字。\n", tags: ["register"], version: 1, confidence: "medium", source_run_id: "", created_at: NOW - 200000, updated_at: NOW - 200000 },
+    ],
+    proposals: [
+      { id: "prop_demo1", kind: "credential", title: "chat.together.ai · 账号 + 密码", site: "chat.together.ai", summary: "批量注册产出", agent_label: "Agent", status: "pending", created_at: NOW - 120, payload_json: JSON.stringify({ label: "Chat 站点账号", account: "aaffdiwc@hotmail.com" }), content_hash: "9c1f7a3e5b2d48c0a6f1a2b3c4d5e6f7" },
+      { id: "prop_demo2", kind: "document", title: "sign/auth-token 参数还原", site: "chat.together.ai", summary: "研究结果归档", agent_label: "Agent", status: "pending", created_at: NOW - 1080, payload_json: JSON.stringify({ title: "sign/auth-token 参数还原", body_md: "## 结论\n\n固定盐来自 client_config。\n" }), content_hash: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d" },
+    ],
     currentRunId: "",
     eventSubscribers: [],
   };
@@ -575,19 +589,27 @@
   }
 
   function fsListing(relPath) {
-    const key = (relPath || "").replace(/^\/+|\/+$/g, "");
+    // 前端传的是沙盒绝对路径（/sandbox/workspace），fixtures 用相对键（workspace）。
+    const key = String(relPath || "")
+      .replace(/^\/sandbox\/?/, "")
+      .replace(/^\/+|\/+$/g, "");
     const entries = workspaceTree[key];
     if (!entries) return null;
     const rel = key;
     const parent = rel ? rel.split("/").slice(0, -1).join("/") : null;
     return {
+      path: `/sandbox/${rel}`.replace(/\/$/, ""),
       rel_path: rel || ".",
       parent_rel_path: parent,
+      is_dir: true,
       entries: entries.map((e) => {
         const childRel = rel ? `${rel}/${e.name}` : e.name;
         return {
           name: e.name,
+          path: `/sandbox/${childRel}`,
+          rel_path: childRel,
           is_dir: e.is_dir,
+          mtime: NOW - 3600,
           size: e.size,
           rel_path: childRel,
           path: `/sandbox/${childRel}`,
@@ -649,11 +671,147 @@
       body = {};
     }
 
+    // --- overview / vault / documents / proposals（新模块，字段与 host/app.py 对齐）
+    if (route === "/api/overview") {
+      return jsonResponse({
+        runs_active: demo.runs.filter((r) => r.status === "running" || r.status === "waiting_for_human").length,
+        runs_today: demo.runs.length,
+        runs_total: demo.runs.length,
+        pending_approvals: demo.proposals.filter((p) => p.status === "pending").length,
+        documents: demo.documents.length,
+        vault_entries: demo.vaultEntries.length,
+        vault_sites: new Set(demo.vaultEntries.map((v) => v.site)).size,
+        app_version: rtState.app.version,
+        generated_at: Date.now() / 1000,
+      });
+    }
+    if (route === "/api/vault/entries") {
+      if (method === "POST") {
+        const entry = {
+          id: randomId("vault_"),
+          site: body.site || "",
+          kind: body.kind || "account",
+          label: body.label || "未命名条目",
+          account: body.account || "",
+          note: body.note || "",
+          status: body.status || "active",
+          source: "manual",
+          created_at: Date.now() / 1000,
+          updated_at: Date.now() / 1000,
+          last_used_at: 0,
+        };
+        demo.vaultEntries.unshift(entry);
+        return jsonResponse({ entry }, 201);
+      }
+      const site = seg[2] === "entries" ? "" : "";
+      return jsonResponse({ entries: demo.vaultEntries.filter((v) => !site || v.site === site) });
+    }
+    if (route === "/api/vault/sites") {
+      const map = new Map();
+      demo.vaultEntries.forEach((v) => {
+        const cur = map.get(v.site) || { site: v.site, count: 0, last_updated: 0 };
+        cur.count += 1;
+        cur.last_updated = Math.max(cur.last_updated, v.updated_at);
+        map.set(v.site, cur);
+      });
+      return jsonResponse({ sites: [...map.values()] });
+    }
+    if (seg[1] === "vault" && seg[2] === "entries" && seg[3]) {
+      const id = seg[3];
+      const entry = demo.vaultEntries.find((v) => v.id === id);
+      if (seg[4] === "reveal") {
+        if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);
+        return jsonResponse({ entry: { ...(entry || {}), secret: "demo-secret-value" }, revealed_at: Date.now() / 1000 });
+      }
+      if (method === "DELETE") {
+        demo.vaultEntries = demo.vaultEntries.filter((v) => v.id !== id);
+        return jsonResponse({ ok: true });
+      }
+      if (method === "PATCH" && entry) {
+        Object.assign(entry, body, { updated_at: Date.now() / 1000 });
+        return jsonResponse({ entry });
+      }
+    }
+    if (route === "/api/vault/lock") return jsonResponse({ ok: true, locked_at: Date.now() / 1000 });
+    if (route === "/api/documents") {
+      if (method === "POST") {
+        const doc = {
+          id: randomId("doc_"),
+          site: body.site || "",
+          title: body.title || "未命名文档",
+          summary: body.summary || "",
+          body_md: body.body_md || "",
+          tags: body.tags || [],
+          version: 1,
+          confidence: body.confidence || "medium",
+          source_run_id: "",
+          created_at: Date.now() / 1000,
+          updated_at: Date.now() / 1000,
+        };
+        demo.documents.unshift(doc);
+        return jsonResponse({ document: doc }, 201);
+      }
+      return jsonResponse({ documents: demo.documents });
+    }
+    if (route === "/api/documents/template") {
+      return jsonResponse({
+        body_md: "## 站点概览\n\n## 登录链路\n\n## 关键参数\n\n## 可复用结论\n",
+      });
+    }
+    if (seg[1] === "documents" && seg[2]) {
+      const id = seg[2];
+      const doc = demo.documents.find((d) => d.id === id);
+      if (method === "PATCH" && doc) {
+        Object.assign(doc, body, { version: (doc.version || 1) + 1, updated_at: Date.now() / 1000 });
+        return jsonResponse({ document: doc });
+      }
+      if (method === "DELETE") {
+        demo.documents = demo.documents.filter((d) => d.id !== id);
+        return jsonResponse({ ok: true });
+      }
+      return doc ? jsonResponse({ document: doc }) : jsonResponse({ detail: "文档不存在" }, 404);
+    }
+    if (route === "/api/proposals") {
+      return jsonResponse({ proposals: demo.proposals });
+    }
+    if (route === "/api/proposals/count") {
+      return jsonResponse({ count: demo.proposals.filter((p) => p.status === "pending").length });
+    }
+    if (seg[1] === "proposals" && seg[2]) {
+      const id = seg[2];
+      const item = demo.proposals.find((p) => p.id === id);
+      if (seg[3] === "reveal") {
+        if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);
+        return jsonResponse({ secret: "demo-secret-value" });
+      }
+      if (seg[3] === "approve") {
+        if (!item) return jsonResponse({ detail: "提案不存在" }, 404);
+        if (body.expected_hash && body.expected_hash !== item.content_hash) {
+          return jsonResponse({ detail: "提案内容已变更，请刷新后重新核对" }, 409);
+        }
+        item.status = "approved";
+        return jsonResponse({ proposal: item });
+      }
+      if (seg[3] === "reject") {
+        if (!item) return jsonResponse({ detail: "提案不存在" }, 404);
+        if (!body.note) return jsonResponse({ detail: "驳回需填写原因" }, 400);
+        item.status = "rejected";
+        return jsonResponse({ proposal: item });
+      }
+      if (method === "PATCH" && item) {
+        Object.assign(item, body);
+        return jsonResponse({ proposal: item });
+      }
+    }
+
     // --- system
     if (route === "/api/system/status") return jsonResponse(statusPayload());
     if (route === "/api/system/app/version") return jsonResponse(clone(rtState.app));
     if (route === "/api/system/app/check-update") {
+      // 演示环境固定比当前版本高一位，用来展示导航红点与「新版本」标识。
       rtState.app.last_checked_at = Date.now() / 1000;
+      rtState.app.latest_version = "v1.4.0";
+      rtState.app.update_available = true;
       return jsonResponse(clone(rtState.app));
     }
     if (route === "/api/system/app/update" || route === "/api/system/app/rollback") {
@@ -702,6 +860,21 @@
     // --- providers
     if (route === "/api/providers" && method === "GET") return jsonResponse({ providers: clone(demo.providers) });
     if (route === "/api/providers" && method === "POST") {
+      // 与 /api/providers 的真实语义一致：带 id 视为 upsert，否则新建。
+      // 视觉辅助开关走的就是这条路径，漏掉 upsert 会让开关点了也不生效。
+      const existing = body.id ? demo.providers.find((x) => x.id === body.id) : null;
+      if (existing) {
+        Object.assign(existing, {
+          name: body.name ?? existing.name,
+          protocol: body.protocol ?? existing.protocol,
+          base_url: body.base_url ?? existing.base_url,
+          model: body.model ?? existing.model,
+          is_vision: Boolean(body.is_vision),
+          max_tokens: body.max_tokens ?? existing.max_tokens ?? 0,
+          proxy_url: body.proxy_url ?? existing.proxy_url ?? "",
+        });
+        return jsonResponse({ provider: clone(existing) });
+      }
       const p = {
         id: randomId("prov_demo_"),
         name: body.name || "演示供应商",
@@ -710,6 +883,8 @@
         model: body.model || "demo-model",
         masked_api_key: body.api_key ? "••••••••" + String(body.api_key).slice(-4) : "",
         is_default: false,
+        is_vision: Boolean(body.is_vision),
+        max_tokens: body.max_tokens || 0,
         proxy_url: body.proxy_url || "",
       };
       demo.providers.push(p);
@@ -903,12 +1078,28 @@
     // --- sandbox fs
     if (route === "/api/sandbox/fs/list") {
       const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      // 注意：path 是完整 URL，splitPath 已剥离查询串，这里必须从原始 path 取参数。
       const listing = fsListing(qs.get("path") || "");
       if (!listing) return jsonResponse({ detail: "演示目录不存在" }, 404);
       return jsonResponse(listing);
     }
     if (route === "/api/sandbox/fs/read") {
-      return jsonResponse({ content: "// 演示文件，内容不存在于真实沙盒。\n", path: body.path || "", size: 0 });
+      const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      const target = qs.get("path") || "";
+      const name = target.split("/").filter(Boolean).pop() || "";
+      const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+      const kind = ["png", "jpg", "jpeg", "webp", "gif"].includes(ext) ? "image" : ["har", "json", "py", "js", "md", "txt", "log", "yaml", "yml"].includes(ext) || !ext ? "text" : "binary";
+      return jsonResponse({
+        kind,
+        path: target,
+        rel_path: target.replace(/^\/sandbox\/?/, ""),
+        name,
+        ext,
+        size: 0,
+        truncated: false,
+        content: `// 演示文件：${target || "(未选择)"}\n// 真实沙盒中这里会是脚本或 JSON 原文。\n`,
+        mime_type: "text/plain",
+      });
     }
     if (route === "/api/sandbox/fs/cleanup") {
       if (!body.confirm || !["tmp", "workspace", "both"].includes(body.scope)) return jsonResponse({ detail: "清理范围无效" }, 400);

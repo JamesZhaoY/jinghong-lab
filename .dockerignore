@@ -11,3 +11,9 @@ data
 tests
 design
 assets
+
+# Frontend sources + local build caches (runtime uses the committed web/ artifact)
+frontend
+web-next
+web-next-demo
+.backup-web-*

@@ -1,0 +1,391 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Eraser, Gauge, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Textarea } from "@/components/ui/primitives";
+import { Dialog, useConfirm } from "@/components/ui/Dialog";
+import { toast } from "@/stores/toast";
+import { fmtRelative } from "@/lib/format";
+import {
+  batchStatus,
+  checkBatch,
+  checkOne,
+  clearProxies,
+  importProxies,
+  loadProxies,
+  removeProxy,
+  type ProxiesPayload,
+  type ProxyBatchStatus,
+} from "./settingsApi";
+
+const PROTOCOLS = [
+  { value: "socks5h", label: "socks5h" },
+  { value: "socks5", label: "socks5" },
+  { value: "http", label: "http" },
+  { value: "https", label: "https" },
+];
+
+function statusTone(status: string): { tone: "ok" | "warn" | "err" | "idle"; text: string } {
+  switch (status) {
+    case "active":
+      return { tone: "ok", text: "激活" };
+    case "ok":
+    case "ready":
+      return { tone: "ok", text: "可用" };
+    case "pending":
+      return { tone: "warn", text: "待测" };
+    case "error":
+    case "failed":
+      return { tone: "err", text: "失败" };
+    default:
+      return { tone: "idle", text: status || "未知" };
+  }
+}
+
+export function ProxiesTab() {
+  const [data, setData] = useState<ProxiesPayload>({ proxies: [], slots: [] });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [importOpen, setImportOpen] = useState(false);
+  const [rawText, setRawText] = useState("");
+  const [protocol, setProtocol] = useState("socks5h");
+  const [region, setRegion] = useState("any");
+  const [importing, setImporting] = useState(false);
+  const [batch, setBatch] = useState<ProxyBatchStatus | null>(null);
+  const [checkingId, setCheckingId] = useState("");
+  const pollRef = useRef<number | undefined>(undefined);
+  const { confirm, confirmNode } = useConfirm();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      setData(await loadProxies());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "代理池读取失败");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const stopPolling = useCallback(() => {
+    if (pollRef.current) window.clearTimeout(pollRef.current);
+    pollRef.current = undefined;
+  }, []);
+
+  const poll = useCallback(async () => {
+    try {
+      const st = await batchStatus();
+      setBatch(st);
+      if (st.running) {
+        pollRef.current = window.setTimeout(() => void poll(), 1200);
+      } else {
+        await load();
+      }
+    } catch {
+      stopPolling();
+    }
+  }, [load, stopPolling]);
+
+  useEffect(() => () => stopPolling(), [stopPolling]);
+
+  const stats = useMemo(() => {
+    const total = data.proxies.length;
+    const ok = data.proxies.filter((p) => p.status === "ok" || p.status === "ready" || p.status === "active").length;
+    const failed = data.proxies.filter((p) => p.status === "error" || p.status === "failed").length;
+    const active = data.proxies.find((p) => p.status === "active");
+    return { total, ok, failed, pending: total - ok - failed, active };
+  }, [data.proxies]);
+
+  async function doImport() {
+    if (!rawText.trim()) {
+      toast("先粘贴代理列表", true);
+      return;
+    }
+    setImporting(true);
+    try {
+      const res = await importProxies(rawText, protocol, region);
+      toast(`已导入：新增 ${res.added ?? 0} · 更新 ${res.updated ?? 0}`);
+      setImportOpen(false);
+      setRawText("");
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "导入失败", true);
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function doBatch() {
+    try {
+      await checkBatch({ limit: 0, concurrency: 6 });
+      toast("已开始全量测活");
+      await poll();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "启动测活失败", true);
+    }
+  }
+
+  async function doCheckOne(id: string) {
+    setCheckingId(id);
+    try {
+      const res = await checkOne(id);
+      toast(res.ok ? `可用${res.latency_ms ? ` · ${Math.round(res.latency_ms)}ms` : ""}` : res.error || "不可用", !res.ok);
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "测活失败", true);
+    } finally {
+      setCheckingId("");
+    }
+  }
+
+  async function doClear(onlyFailed: boolean) {
+    const ok = await confirm({
+      title: onlyFailed ? "清理全部失败条目？" : "清空整个代理池？",
+      text: onlyFailed ? "仅移除状态为失败或错误的条目。" : "所有代理配置都会被移除，无法撤销。",
+      okText: onlyFailed ? "清理失败项" : "全部清空",
+      tone: "danger",
+    });
+    if (!ok) return;
+    try {
+      const res = await clearProxies(onlyFailed);
+      toast(`已移除 ${res.removed} 条`);
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "清理失败", true);
+    }
+  }
+
+  async function doRemove(id: string, label: string) {
+    const ok = await confirm({ title: `删除 ${label}？`, text: "该代理条目会从池中移除。", okText: "删除", tone: "danger" });
+    if (!ok) return;
+    try {
+      await removeProxy(id);
+      toast("已删除");
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "删除失败", true);
+    }
+  }
+
+  const progress = batch && batch.total > 0 ? Math.round((batch.checked / batch.total) * 100) : 0;
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      <Panel
+        title="代理池"
+        extra={
+          <span className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" onClick={() => void load()} disabled={loading}>
+              <RefreshCw size={12} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
+              刷新
+            </Button>
+            <Button size="sm" onClick={() => setImportOpen(true)}>
+              <Plus size={12} strokeWidth={1.7} />
+              导入
+            </Button>
+            <Button size="sm" onClick={() => void doBatch()} disabled={Boolean(batch?.running)}>
+              <Gauge size={12} strokeWidth={1.7} />
+              {batch?.running ? "测活中…" : "全量测活"}
+            </Button>
+            <Button size="sm" onClick={() => void doClear(true)}>
+              <Eraser size={12} strokeWidth={1.7} />
+              清理失败
+            </Button>
+          </span>
+        }
+        bodyClassName="p-2.5"
+      >
+        {error && (
+          <p role="alert" className="mb-2 rounded-md border border-danger/25 bg-danger/10 px-2 py-1.5 text-[11px] text-danger">
+            {error}
+          </p>
+        )}
+
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {[
+            ["条目", String(stats.total), ""],
+            ["可用", String(stats.ok), "text-teal"],
+            ["失败", String(stats.failed), "text-danger"],
+            ["待测", String(stats.pending), ""],
+          ].map(([label, value, tone]) => (
+            <div key={label} className="rounded-md border border-line bg-panel2 px-2.5 py-2">
+              <div className="text-[9.5px] text-tx3">{label}</div>
+              <div className={`mt-0.5 font-mono text-[15px] font-semibold ${tone}`}>{value}</div>
+            </div>
+          ))}
+        </div>
+
+        {(batch?.running || (batch?.total ?? 0) > 0) && (
+          <div className="mt-2.5 rounded-md border border-line bg-panel2 px-2.5 py-2">
+            <div className="flex items-center gap-2 text-[10px] text-tx2">
+              <span className="flex-1">
+                {batch?.running
+                  ? `测活中 ${batch.checked}/${batch.total}${batch.current ? ` · ${batch.current}` : ""}`
+                  : `上次测活：成功 ${batch?.ok_count ?? 0} · 失败 ${batch?.fail_count ?? 0}`}
+              </span>
+              <span className="font-mono text-tx3">{progress}%</span>
+            </div>
+            <div className="mt-1.5 h-[3px] overflow-hidden rounded-full bg-accent/15">
+              <div
+                className="h-full rounded-full bg-[linear-gradient(90deg,#7e8bf0,#9aa6fb)] transition-[width] duration-300"
+                style={{ width: `${progress}%` }}
+              />
+            </div>
+            {batch?.error && <div className="mt-1 text-[9.5px] text-danger">{batch.error}</div>}
+          </div>
+        )}
+
+        {!!data.slots.length && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[9.5px] text-tx3">
+            <span>已分配槽位</span>
+            {data.slots.map((s, i) => (
+              <span key={`${s.slot_id ?? i}`} className="rounded border border-line px-1.5 py-0.5 font-mono">
+                {s.slot_id ?? `slot${i}`}
+                {s.exit_ip ? ` · ${s.exit_ip}` : ""}
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="mt-2.5 overflow-auto rounded-md border border-line">
+          <table className="w-full min-w-[700px] table-fixed border-collapse text-left">
+            <thead>
+              <tr>
+                {[
+                  ["出口", "30%"],
+                  ["协议", "12%"],
+                  ["地区", "10%"],
+                  ["延迟", "12%"],
+                  ["状态", "12%"],
+                  ["检查", "12%"],
+                  ["", "12%"],
+                ].map(([label, w]) => (
+                  <th
+                    key={label}
+                    style={{ width: w }}
+                    className="h-7 border-b border-line bg-accent/5 px-2 text-[9px] font-semibold tracking-wide text-tx3"
+                  >
+                    {label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {data.proxies.map((row) => {
+                const st = statusTone(row.status);
+                return (
+                  <tr key={row.id} className="border-b border-line last:border-0 hover:bg-accent/6">
+                    <td className="px-2 py-1.5">
+                      <div className="truncate text-[11px] text-tx" title={row.label || row.masked_value}>
+                        {row.label || "未命名"}
+                      </div>
+                      <div className="truncate font-mono text-[9px] text-tx3" title={row.masked_value}>
+                        {row.masked_value}
+                      </div>
+                    </td>
+                    <td className="px-2 py-1.5">
+                      <Pill tone="idle">{row.protocol || row.kind || "—"}</Pill>
+                    </td>
+                    <td className="truncate px-2 py-1.5 font-mono text-[10px] text-tx3">
+                      {row.last_country || row.region_default || "any"}
+                    </td>
+                    <td className="px-2 py-1.5 font-mono text-[10px] text-tx3">
+                      {row.last_latency_ms ? `${Math.round(row.last_latency_ms)} ms` : "—"}
+                    </td>
+                    <td className="px-2 py-1.5">
+                      <Pill tone={st.tone}>{st.text}</Pill>
+                    </td>
+                    <td className="px-2 py-1.5 font-mono text-[9.5px] text-tx3">
+                      {row.checked_at ? fmtRelative(row.checked_at) : "未测"}
+                    </td>
+                    <td className="px-2 py-1.5">
+                      <div className="flex justify-end gap-0.5">
+                        <IconButton
+                          label={`测活 ${row.label || row.id}`}
+                          onClick={() => void doCheckOne(row.id)}
+                          disabled={checkingId === row.id}
+                        >
+                          <Gauge
+                            size={13}
+                            strokeWidth={1.7}
+                            className={checkingId === row.id ? "animate-pulse" : undefined}
+                          />
+                        </IconButton>
+                        <IconButton
+                          label={`删除 ${row.label || row.id}`}
+                          onClick={() => void doRemove(row.id, row.label || row.id)}
+                          className="hover:bg-danger/12 hover:text-danger"
+                        >
+                          <Trash2 size={13} strokeWidth={1.7} />
+                        </IconButton>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {!data.proxies.length && (
+                <tr>
+                  <td colSpan={7}>
+                    {loading ? (
+                      <div className="py-7 text-center text-[11px] text-tx3">正在读取代理池…</div>
+                    ) : (
+                      <EmptyState title="代理池为空" desc="导入 socks5h / http(s) 代理后可以全量测活并分配槽位。">
+                        <Button size="sm" onClick={() => setImportOpen(true)}>
+                          导入代理
+                        </Button>
+                      </EmptyState>
+                    )}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+
+      <Dialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="导入代理"
+        description="每行一条，支持 host:port、user:pass@host:port 或完整 URL；协议与地区按下方默认值补齐。"
+        width={500}
+        footer={
+          <>
+            <Button size="sm" onClick={() => setImportOpen(false)}>
+              取消
+            </Button>
+            <Button size="sm" variant="primary" onClick={() => void doImport()} disabled={importing}>
+              {importing ? "导入中…" : "开始导入"}
+            </Button>
+          </>
+        }
+      >
+        <div className="mt-3 flex flex-col gap-2">
+          <Textarea
+            rows={7}
+            value={rawText}
+            onChange={(e) => setRawText(e.target.value)}
+            placeholder={"1.2.3.4:1080\nuser:pass@5.6.7.8:8080\nsocks5h://user:pass@9.9.9.9:1080"}
+            className="font-mono text-[10.5px]"
+            aria-label="代理列表"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[10px] text-tx3">协议</span>
+            <Segment value={protocol} onChange={setProtocol} options={PROTOCOLS} />
+            <span className="text-[10px] text-tx3">地区</span>
+            <Input
+              value={region}
+              onChange={(e) => setRegion(e.target.value)}
+              className="w-[90px]"
+              aria-label="默认地区"
+            />
+          </div>
+        </div>
+      </Dialog>
+      {confirmNode}
+    </div>
+  );
+}

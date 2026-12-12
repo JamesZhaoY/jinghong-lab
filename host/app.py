@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 import shutil
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -34,7 +35,10 @@ from .rea_provisioner import ReaProvisioner
 from .state_db import PROJECT_ROOT, HostStateStore
 from .tls_policy import allow_domain
 
-WEB_DIR = PROJECT_ROOT / "web"
+# Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
+# run-service.sh). Static assets must follow that root too, otherwise the Python side comes
+# from the overlay while the UI is still served from the baked-in image copy.
+WEB_DIR = (Path(os.environ.get("JINGHONG_CODE_ROOT") or PROJECT_ROOT) / "web").resolve()
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 
 
@@ -163,6 +167,66 @@ class ICloudAliasPayload(BaseModel):
 class WorkspaceCleanupPayload(BaseModel):
     scope: Literal["tmp", "workspace", "both"]
     confirm: Literal[True]
+
+
+class VaultEntryPayload(BaseModel):
+    site: str
+    kind: Literal["account", "api_key", "token", "cookie"] = "account"
+    label: str
+    account: str = ""
+    secret: str = ""
+    note: str = ""
+    status: Literal["active", "review", "expired"] = "active"
+
+
+class VaultEntryPatchPayload(BaseModel):
+    site: str | None = None
+    kind: Literal["account", "api_key", "token", "cookie"] | None = None
+    label: str | None = None
+    account: str | None = None
+    secret: str | None = None
+    note: str | None = None
+    status: Literal["active", "review", "expired"] | None = None
+
+
+class VaultRevealPayload(BaseModel):
+    confirm: bool = False
+
+
+class DocumentPayload(BaseModel):
+    site: str = ""
+    title: str
+    summary: str = ""
+    body_md: str = ""
+    tags: list[str] = Field(default_factory=list)
+    confidence: Literal["low", "medium", "high"] = "medium"
+    source_run_id: str = ""
+    evidence: list[Any] = Field(default_factory=list)
+
+
+class DocumentPatchPayload(BaseModel):
+    site: str | None = None
+    title: str | None = None
+    summary: str | None = None
+    body_md: str | None = None
+    tags: list[str] | None = None
+    confidence: Literal["low", "medium", "high"] | None = None
+    source_run_id: str | None = None
+    evidence: list[Any] | None = None
+
+
+class ProposalPatchPayload(BaseModel):
+    payload: dict[str, Any]
+    summary: str = ""
+
+
+class ProposalApprovePayload(BaseModel):
+    expected_hash: str
+    note: str = ""
+
+
+class ProposalRejectPayload(BaseModel):
+    note: str = ""
 
 
 def _clear_workspace(store: HostStateStore, scope: str) -> int:
@@ -569,6 +633,195 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             "version": st["version"],
             "log": st["log"],
         }
+
+    # --- Overview (首页统计) ---
+    @app.get("/api/overview")
+    async def overview() -> dict[str, Any]:
+        return {
+            **store.overview_counts(),
+            "app_version": read_app_version(),
+            "generated_at": time.time(),
+        }
+
+    # --- Vault (凭据保险库：列表永不返回密文/明文) ---
+    @app.get("/api/vault/entries")
+    async def vault_list_entries(site: str = "", kind: str = "", q: str = "") -> dict[str, Any]:
+        return {"entries": store.list_vault_entries(site=site, kind=kind, query=q)}
+
+    @app.get("/api/vault/sites")
+    async def vault_list_sites() -> dict[str, Any]:
+        return {"sites": store.list_vault_sites()}
+
+    @app.post("/api/vault/entries")
+    async def vault_create_entry(payload: VaultEntryPayload) -> dict[str, Any]:
+        try:
+            entry = store.create_vault_entry(
+                site=payload.site,
+                kind=payload.kind,
+                label=payload.label,
+                account=payload.account,
+                secret=payload.secret,
+                note=payload.note,
+                status=payload.status,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"entry": entry}
+
+    @app.patch("/api/vault/entries/{entry_id}")
+    async def vault_update_entry(entry_id: str, payload: VaultEntryPatchPayload) -> dict[str, Any]:
+        try:
+            entry = store.update_vault_entry(entry_id, payload.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not entry:
+            raise HTTPException(status_code=404, detail="凭据条目不存在")
+        return {"entry": entry}
+
+    @app.delete("/api/vault/entries/{entry_id}")
+    async def vault_delete_entry(entry_id: str) -> dict[str, Any]:
+        if not store.delete_vault_entry(entry_id):
+            raise HTTPException(status_code=404, detail="凭据条目不存在")
+        return {"deleted": True, "id": entry_id}
+
+    @app.post("/api/vault/entries/{entry_id}/reveal")
+    async def vault_reveal_entry(entry_id: str, payload: VaultRevealPayload) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=400, detail="需要二次确认才能显示敏感值")
+        try:
+            entry = store.get_vault_entry(entry_id, reveal=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not entry:
+            raise HTTPException(status_code=404, detail="凭据条目不存在")
+        store.log_audit(
+            "vault", "reveal", {"entry_id": entry_id, "site": entry.get("site", ""), "label": entry.get("label", "")}
+        )
+        return {"entry": entry, "revealed_at": time.time()}
+
+    @app.post("/api/vault/lock")
+    async def vault_lock() -> dict[str, Any]:
+        locked_at = time.time()
+        store.log_audit("vault", "lock", {"locked_at": locked_at})
+        return {"ok": True, "locked_at": locked_at}
+
+    # --- Research Documents (列表不含 body_md 全文) ---
+    @app.get("/api/documents")
+    async def documents_list(site: str = "", q: str = "") -> dict[str, Any]:
+        return {
+            "documents": store.list_documents(site=site, query=q),
+            "sites": store.list_document_sites(),
+        }
+
+    # 必须注册在 /api/documents/{doc_id} 之前，否则 "template" 会被当成 doc_id 吞掉。
+    @app.get("/api/documents/template")
+    async def documents_template() -> dict[str, Any]:
+        return {"template": store.document_template()}
+
+    @app.get("/api/documents/{doc_id}")
+    async def documents_get(doc_id: str) -> dict[str, Any]:
+        doc = store.get_document(doc_id)
+        if not doc:
+            raise HTTPException(status_code=404, detail="文档不存在")
+        return {"document": doc}
+
+    @app.post("/api/documents")
+    async def documents_create(payload: DocumentPayload) -> dict[str, Any]:
+        try:
+            doc = store.create_document(
+                site=payload.site,
+                title=payload.title,
+                summary=payload.summary,
+                body_md=payload.body_md,
+                tags=payload.tags,
+                confidence=payload.confidence,
+                source_run_id=payload.source_run_id,
+                evidence=payload.evidence,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"document": doc}
+
+    @app.patch("/api/documents/{doc_id}")
+    async def documents_update(doc_id: str, payload: DocumentPatchPayload) -> dict[str, Any]:
+        try:
+            doc = store.update_document(doc_id, payload.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not doc:
+            raise HTTPException(status_code=404, detail="文档不存在")
+        return {"document": doc}
+
+    @app.delete("/api/documents/{doc_id}")
+    async def documents_delete(doc_id: str) -> dict[str, Any]:
+        if not store.delete_document(doc_id):
+            raise HTTPException(status_code=404, detail="文档不存在")
+        return {"deleted": True, "id": doc_id}
+
+    # --- Approval Proposals (Agent 提案 → 用户批准后才落库) ---
+    @app.get("/api/proposals")
+    async def proposals_list(status: str = "pending") -> dict[str, Any]:
+        try:
+            proposals = store.list_proposals(status=status)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"proposals": proposals, "count": len(proposals)}
+
+    @app.get("/api/proposals/count")
+    async def proposals_count() -> dict[str, Any]:
+        return {"pending": store.count_pending_proposals()}
+
+    @app.patch("/api/proposals/{proposal_id}")
+    async def proposals_update(proposal_id: str, payload: ProposalPatchPayload) -> dict[str, Any]:
+        try:
+            proposal = store.update_proposal(proposal_id, payload.payload, summary=payload.summary)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="提案不存在") from exc
+        except ValueError as exc:
+            status_code = 400 if "已处理" in str(exc) else 409
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        return {"proposal": proposal}
+
+    @app.post("/api/proposals/{proposal_id}/approve")
+    async def proposals_approve(proposal_id: str, payload: ProposalApprovePayload) -> dict[str, Any]:
+        try:
+            proposal = store.approve_proposal(
+                proposal_id, expected_hash=payload.expected_hash, note=payload.note
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="提案不存在") from exc
+        except ValueError as exc:
+            # 内容变更 → 409；其余（重复批准、字段非法）→ 400
+            status_code = 409 if "内容已变更" in str(exc) else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        return {"proposal": proposal}
+
+    @app.post("/api/proposals/{proposal_id}/reveal")
+    async def proposals_reveal_secret(proposal_id: str, payload: VaultRevealPayload) -> dict[str, Any]:
+        """人工核对凭据提案：明文只在本次响应返回，调用方负责隐藏与超时。"""
+        if not payload.confirm:
+            raise HTTPException(status_code=400, detail="需要二次确认后才能查看密钥值")
+        try:
+            data = store.reveal_proposal_secret(proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="提案不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.log_audit(
+            "approval", "reveal", {"proposal_id": proposal_id, "site": data.get("site", "")}
+        )
+        data["revealed_at"] = time.time()
+        return data
+
+    @app.post("/api/proposals/{proposal_id}/reject")
+    async def proposals_reject(proposal_id: str, payload: ProposalRejectPayload | None = None) -> dict[str, Any]:
+        try:
+            proposal = store.reject_proposal(proposal_id, note=(payload.note if payload else ""))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="提案不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"proposal": proposal}
 
     # --- Custom AI Providers ---
     @app.get("/api/providers")

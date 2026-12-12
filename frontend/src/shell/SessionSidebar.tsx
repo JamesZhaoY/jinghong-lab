@@ -1,0 +1,474 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import {
+  LogOut,
+  Moon,
+  Plus,
+  Search,
+  Sun,
+  PanelLeftClose,
+  FolderPlus,
+} from "lucide-react";
+import { useUi } from "@/stores/ui";
+import { useRuns } from "@/stores/runs";
+import { toast } from "@/stores/toast";
+import { get, post } from "@/lib/api";
+import { copyText } from "@/lib/format";
+import type { Folder, RunMeta } from "@/lib/types";
+import { IconButton, Input } from "@/components/ui/primitives";
+import { Dialog, useConfirm } from "@/components/ui/Dialog";
+import { FolderGroup } from "@/sessions/FolderGroup";
+import { ContextMenu, icons, type MenuAction } from "@/sessions/ContextMenu";
+import { useSessionUser } from "./useSystemStatus";
+
+type Tab = "active" | "archived";
+
+export function SessionSidebar() {
+  const activeRunId = useUi((s) => s.activeRunId);
+  const openRun = useUi((s) => s.openRun);
+  const addPane = useUi((s) => s.addPane);
+  const toggleSidebar = useUi((s) => s.toggleSidebar);
+  const toggleTheme = useUi((s) => s.toggleTheme);
+  const theme = useUi((s) => s.theme);
+  const sidebarWidth = useUi((s) => s.sidebarWidth);
+  const setSidebarWidth = useUi((s) => s.setSidebarWidth);
+
+  const runs = useRuns((s) => s.runs);
+  const folders = useRuns((s) => s.folders);
+  const load = useRuns((s) => s.load);
+  const loading = useRuns((s) => s.loading);
+  const patchRun = useRuns((s) => s.patchRun);
+  const removeRun = useRuns((s) => s.removeRun);
+  const autoTitle = useRuns((s) => s.autoTitle);
+  const moveFolder = useRuns((s) => s.moveFolder);
+  const createFolder = useRuns((s) => s.createFolder);
+  const renameFolder = useRuns((s) => s.renameFolder);
+  const deleteFolder = useRuns((s) => s.deleteFolder);
+
+  const [tab, setTab] = useState<Tab>("active");
+  const [query, setQuery] = useState("");
+  const [archivedRuns, setArchivedRuns] = useState<RunMeta[]>([]);
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [menu, setMenu] = useState<{ x: number; y: number; actions: MenuAction[] } | null>(null);
+  const [renaming, setRenaming] = useState<{ kind: "run" | "folder"; id: string; value: string } | null>(null);
+  const [folderDialog, setFolderDialog] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const { confirm, confirmNode } = useConfirm();
+  const user = useSessionUser();
+  const rootRef = useRef<HTMLElement>(null);
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    document.documentElement.dataset.view = "chat";
+  }, []);
+
+  // App 的网格列宽写死 264px；拖拽时只替换第二列，保留是否含右栏的原始结构。
+  useLayoutEffect(() => {
+    const parent = rootRef.current?.parentElement;
+    if (!parent) return;
+    const cols = parent.style.gridTemplateColumns.split(/\s+(?![^(]*\))/).filter(Boolean);
+    if (cols.length >= 3) {
+      cols[1] = `${sidebarWidth}px`;
+      parent.style.gridTemplateColumns = cols.join(" ");
+    }
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    if (tab !== "archived") return;
+    let alive = true;
+    get<{ runs?: RunMeta[] }>("/api/agent/runs?archived=1&limit=200")
+      .then((d) => {
+        if (alive) setArchivedRuns(Array.isArray(d.runs) ? d.runs : []);
+      })
+      .catch(() => {
+        if (alive) setArchivedRuns([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab, runs]);
+
+  const source = tab === "archived" ? archivedRuns : runs;
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return source;
+    return source.filter((r) => String(r.title ?? "").toLowerCase().includes(q));
+  }, [source, query]);
+
+  const groups = useMemo(() => {
+    const byFolder = new Map<string, RunMeta[]>();
+    for (const f of folders) byFolder.set(f.id, []);
+    const loose: RunMeta[] = [];
+    for (const r of filtered) {
+      const fid = String(r.folder_id ?? "");
+      if (fid && byFolder.has(fid)) byFolder.get(fid)!.push(r);
+      else loose.push(r);
+    }
+    return { byFolder, loose };
+  }, [filtered, folders]);
+
+  const onDragEnd = async (e: DragEndEvent) => {
+    const runId = String(e.active.data.current?.runId ?? "");
+    const folderId = String(e.over?.data.current?.folderId ?? "");
+    if (!runId || !e.over) return;
+    try {
+      await moveFolder(runId, folderId);
+      toast(folderId ? "已移入目录" : "已移出目录");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "移动失败", true);
+    }
+  };
+
+  const startRename = (kind: "run" | "folder", id: string, value: string) =>
+    setRenaming({ kind, id, value });
+
+  const commitRename = async () => {
+    if (!renaming) return;
+    const name = renaming.value.trim();
+    setRenaming(null);
+    if (!name) return;
+    try {
+      if (renaming.kind === "run") await patchRun(renaming.id, { title: name });
+      else await renameFolder(renaming.id, name);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "重命名失败", true);
+    }
+  };
+
+  const runActions = (run: RunMeta): MenuAction[] => [
+    {
+      key: "rename",
+      label: "重命名",
+      icon: icons.Pencil,
+      hint: "F2",
+      onRun: () => startRename("run", run.id, run.title ?? ""),
+    },
+    {
+      key: "auto",
+      label: "智能命名",
+      icon: icons.Sparkles,
+      onRun: async () => {
+        try {
+          await autoTitle(run.id);
+          toast("已生成标题");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : "智能命名失败", true);
+        }
+      },
+    },
+    {
+      key: "pin",
+      label: run.is_pinned ? "取消置顶" : "置顶",
+      icon: icons.Pin,
+      onRun: () => patchRun(run.id, { is_pinned: !run.is_pinned }).catch(() => toast("操作失败", true)),
+    },
+    {
+      key: "archive",
+      label: run.is_archived ? "取消归档" : "归档",
+      icon: icons.Archive,
+      onRun: async () => {
+        try {
+          await patchRun(run.id, { is_archived: !run.is_archived });
+          await load();
+          toast(run.is_archived ? "已取消归档" : "已归档");
+        } catch {
+          toast("归档失败", true);
+        }
+      },
+    },
+    {
+      key: "pane",
+      label: "在新分窗打开",
+      icon: icons.Columns2,
+      onRun: () => addPane(run.id),
+    },
+    {
+      key: "separate",
+      label: "独立窗口打开",
+      icon: icons.ExternalLink,
+      onRun: () => window.open(`/?standalone=1&run=${encodeURIComponent(run.id)}`, "_blank", "noopener"),
+    },
+    {
+      key: "copy",
+      label: "复制运行 ID",
+      icon: icons.Copy,
+      onRun: async () => {
+        await copyText(run.id);
+        toast("已复制运行 ID");
+      },
+    },
+    {
+      key: "delete",
+      label: "删除会话",
+      icon: icons.Trash2,
+      danger: true,
+      onRun: async () => {
+        const ok = await confirm({
+          title: "删除这个会话？",
+          text: "会话记录与对应沙盒目录会被清理，无法恢复。",
+          okText: "删除",
+        });
+        if (!ok) return;
+        try {
+          await removeRun(run.id);
+          toast("已删除");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : "删除失败", true);
+        }
+      },
+    },
+  ];
+
+  const folderActions = (folder: Folder): MenuAction[] => [
+    {
+      key: "rename",
+      label: "重命名目录",
+      icon: icons.Pencil,
+      onRun: () => startRename("folder", folder.id, folder.name),
+    },
+    {
+      key: "delete",
+      label: "删除目录",
+      icon: icons.Trash2,
+      danger: true,
+      onRun: async () => {
+        const ok = await confirm({
+          title: `删除目录「${folder.name}」？`,
+          text: "目录内的会话会回到「未分组」，不会删除会话本身。",
+          okText: "删除目录",
+        });
+        if (!ok) return;
+        try {
+          await deleteFolder(folder.id);
+          toast("已删除目录");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : "删除目录失败", true);
+        }
+      },
+    },
+  ];
+
+  const submitFolder = async () => {
+    const name = folderName.trim();
+    setFolderDialog(false);
+    setFolderName("");
+    if (!name) return;
+    try {
+      await createFolder(name);
+      toast("已创建目录");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "创建目录失败", true);
+    }
+  };
+
+  const logout = async () => {
+    try {
+      await post("/api/auth/logout");
+    } catch {
+      /* 忽略 */
+    }
+    location.replace("/login");
+  };
+
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    const onMove = (ev: PointerEvent) => setSidebarWidth(startW + (ev.clientX - startX));
+    const onUp = () => {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+    };
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+  };
+
+  return (
+    <aside
+      ref={rootRef}
+      aria-label="会话列表"
+      className="relative flex min-h-0 flex-col border-r border-line bg-panel"
+      style={{ width: sidebarWidth }}
+    >
+      <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
+        <div className="flex items-center justify-between px-0.5">
+          <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-tx3">会话</span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label="新建目录"
+              title="新建目录"
+              onClick={() => setFolderDialog(true)}
+              className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+            >
+              <FolderPlus size={14} strokeWidth={1.7} />
+            </button>
+            <IconButton label="收起侧栏 ⌘B" onClick={toggleSidebar}>
+              <PanelLeftClose size={14} strokeWidth={1.7} />
+            </IconButton>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            openRun("");
+            toast("新建任务：在输入框描述目标");
+          }}
+          className="flex h-[31px] items-center justify-center gap-1.5 rounded-lg bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[12px] font-semibold text-[#0b0c16] shadow-[inset_0_1px_0_rgba(255,255,255,.18)] hover:brightness-105"
+        >
+          <Plus size={14} strokeWidth={2} />
+          新建任务
+        </button>
+
+        <label className="flex h-[30px] items-center gap-1.5 rounded-lg border border-line bg-panel2 px-2 text-tx3">
+          <Search size={14} strokeWidth={1.7} />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索会话…"
+            aria-label="搜索会话"
+            className="h-auto border-0 bg-transparent p-0 text-[12px] focus:border-0"
+          />
+          <span className="rounded border border-line-strong px-1 py-0.5 font-mono text-[10px] text-tx3">⌘K</span>
+        </label>
+
+        <div role="tablist" aria-label="会话范围" className="flex gap-0.5 rounded-[7px] border border-line bg-panel2 p-0.5">
+          {(["active", "archived"] as Tab[]).map((t) => (
+            <button
+              key={t}
+              role="tab"
+              aria-selected={tab === t}
+              type="button"
+              onClick={() => setTab(t)}
+              className={`h-6 flex-1 rounded-[5px] text-[11px] ${
+                tab === t ? "bg-elev text-tx shadow-[0_1px_2px_rgba(0,0,0,.25)]" : "text-tx3"
+              }`}
+            >
+              {t === "active" ? "活跃" : "已归档"}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <DndContext sensors={sensors} onDragEnd={onDragEnd}>
+        <div className="min-h-0 flex-1 overflow-auto px-2 pb-3">
+          {loading && !source.length && <p className="px-2 py-3 text-[11px] text-tx3">正在读取会话…</p>}
+          {!loading && !filtered.length && (
+            <p className="px-2 py-3 text-[11px] text-tx3">
+              {query ? "没有匹配的会话" : tab === "archived" ? "暂无已归档会话" : "还没有会话，点上方新建任务"}
+            </p>
+          )}
+          {folders.map((f) => (
+            <FolderGroup
+              key={f.id}
+              folder={f}
+              runs={groups.byFolder.get(f.id) ?? []}
+              collapsed={Boolean(collapsed[f.id])}
+              onToggle={() => setCollapsed((c) => ({ ...c, [f.id]: !c[f.id] }))}
+              activeRunId={activeRunId}
+              onSelect={openRun}
+              onRunContext={(run, e) => setMenu({ x: e.clientX, y: e.clientY, actions: runActions(run) })}
+              onFolderContext={(folder, e) => setMenu({ x: e.clientX, y: e.clientY, actions: folderActions(folder) })}
+            />
+          ))}
+          {groups.loose.length > 0 && (
+            <FolderGroup
+              folder={null}
+              runs={groups.loose}
+              collapsed={Boolean(collapsed.__loose)}
+              onToggle={() => setCollapsed((c) => ({ ...c, __loose: !c.__loose }))}
+              activeRunId={activeRunId}
+              onSelect={openRun}
+              onRunContext={(run, e) => setMenu({ x: e.clientX, y: e.clientY, actions: runActions(run) })}
+            />
+          )}
+        </div>
+      </DndContext>
+
+      <div className="flex items-center gap-1 border-t border-line p-2">
+        <div className="min-w-0 flex-1 pl-1">
+          <b className="block truncate text-[11.5px] font-medium">{user || "未登录"}</b>
+          <span className="text-[10px] text-tx3">会话 30 天</span>
+        </div>
+        <IconButton label="切换主题 ⌘J" onClick={toggleTheme}>
+          {theme === "dark" ? <Moon size={14} strokeWidth={1.7} /> : <Sun size={14} strokeWidth={1.7} />}
+        </IconButton>
+        <IconButton label="退出登录" onClick={logout}>
+          <LogOut size={14} strokeWidth={1.7} />
+        </IconButton>
+      </div>
+
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整会话栏宽度"
+        onPointerDown={startResize}
+        className="absolute -right-1 top-0 h-full w-2 cursor-col-resize"
+      />
+
+      {menu && <ContextMenu x={menu.x} y={menu.y} actions={menu.actions} onClose={() => setMenu(null)} />}
+
+      <Dialog
+        open={Boolean(renaming)}
+        onClose={() => setRenaming(null)}
+        title={renaming?.kind === "folder" ? "重命名目录" : "重命名会话"}
+        footer={
+          <>
+            <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setRenaming(null)}>
+              取消
+            </button>
+            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[#0b0c16]" onClick={commitRename}>
+              保存
+            </button>
+          </>
+        }
+      >
+        <Input
+          autoFocus
+          value={renaming?.value ?? ""}
+          onChange={(e) => setRenaming((r) => (r ? { ...r, value: e.target.value } : r))}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commitRename();
+          }}
+          className="mt-2"
+        />
+      </Dialog>
+
+      <Dialog
+        open={folderDialog}
+        onClose={() => setFolderDialog(false)}
+        title="新建目录"
+        description="目录用于归类会话，可拖拽移动。"
+        footer={
+          <>
+            <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setFolderDialog(false)}>
+              取消
+            </button>
+            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[#0b0c16]" onClick={submitFolder}>
+              创建
+            </button>
+          </>
+        }
+      >
+        <Input
+          autoFocus
+          value={folderName}
+          placeholder="目录名称"
+          onChange={(e) => setFolderName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") submitFolder();
+          }}
+          className="mt-2"
+        />
+      </Dialog>
+
+      {confirmNode}
+    </aside>
+  );
+}

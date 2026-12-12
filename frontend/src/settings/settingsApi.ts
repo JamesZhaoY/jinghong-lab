@@ -1,0 +1,224 @@
+import { del, get, listOf, post } from "@/lib/api";
+
+export interface ProviderRow {
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  model: string;
+  max_tokens?: number;
+  is_default?: boolean;
+  is_vision?: boolean | number;
+  has_api_key?: boolean;
+  masked_api_key?: string;
+  proxy_url?: string;
+  extra_headers?: Record<string, string>;
+}
+
+export interface ProviderInput {
+  id?: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  model: string;
+  api_key?: string;
+  max_tokens?: number;
+  is_vision?: boolean;
+  is_default?: boolean;
+  proxy_url?: string;
+}
+
+export interface ProxyRow {
+  id: string;
+  kind: string;
+  label: string;
+  masked_value: string;
+  region_default: string;
+  status: string;
+  last_exit_ip?: string;
+  last_country?: string;
+  last_latency_ms?: number;
+  last_error?: string;
+  protocol?: string;
+  checked_at?: number;
+}
+
+export interface ProxyBatchStatus {
+  running: boolean;
+  total: number;
+  checked: number;
+  ok_count: number;
+  fail_count: number;
+  current: string;
+  error: string;
+  started_at: number;
+  finished_at: number;
+}
+
+export interface SlotRow {
+  slot_id?: string;
+  proxy_id?: string;
+  region?: string;
+  exit_ip?: string;
+}
+
+export interface ProxiesPayload {
+  proxies: ProxyRow[];
+  slots: SlotRow[];
+}
+
+export interface AuthSession {
+  id: string;
+  created_at: number;
+  last_seen_at: number;
+  expires_at: number;
+  ua: string;
+  ip: string;
+}
+
+export interface AppVersionPayload {
+  current_version?: string;
+  latest_version?: string;
+  update_available?: boolean;
+  runtime_mode?: string;
+  active_code_root?: string;
+  running?: boolean;
+  message?: string;
+  log?: string[];
+}
+
+export interface RuntimeStatus {
+  phase: string;
+  progress: number;
+  installed: boolean;
+  version: string;
+  latest_version: string;
+  target_version?: string;
+  update_available: boolean;
+  running: boolean;
+  message: string;
+  log?: string[];
+}
+
+export async function loadProviders(): Promise<ProviderRow[]> {
+  const data = await get<unknown>("/api/providers");
+  return listOf<ProviderRow>(data, ["providers"]);
+}
+
+export function saveProvider(payload: ProviderInput) {
+  return post<{ provider: ProviderRow }>("/api/providers", payload);
+}
+
+export function removeProvider(id: string) {
+  return del<{ deleted: boolean }>(`/api/providers/${encodeURIComponent(id)}`);
+}
+
+export function testProvider(id: string) {
+  return post<{ ok?: boolean; latency_ms?: number; model?: string; reply?: string }>(
+    `/api/providers/${encodeURIComponent(id)}/test`
+  );
+}
+
+export function fetchModels(payload: { id?: string; protocol: string; base_url: string; api_key?: string }) {
+  return post<{ count: number; models: string[] }>("/api/providers/fetch-models", payload);
+}
+
+export async function loadProxies(): Promise<ProxiesPayload> {
+  const data = await get<Partial<ProxiesPayload>>("/api/proxies");
+  return { proxies: data.proxies ?? [], slots: data.slots ?? [] };
+}
+
+export function importProxies(rawText: string, defaultProtocol: string, regionDefault: string) {
+  return post<{ added?: number; updated?: number; skipped?: number }>("/api/proxies/import", {
+    raw_text: rawText,
+    default_protocol: defaultProtocol,
+    region_default: regionDefault,
+  });
+}
+
+export function checkBatch(params: { limit?: number; concurrency?: number; only_untested?: boolean }) {
+  const qs = new URLSearchParams();
+  qs.set("limit", String(params.limit ?? 0));
+  qs.set("concurrency", String(params.concurrency ?? 6));
+  qs.set("only_untested", params.only_untested ? "true" : "false");
+  return post<{ started?: boolean; total?: number }>(`/api/proxies/check-batch?${qs.toString()}`);
+}
+
+export function batchStatus() {
+  return get<ProxyBatchStatus>("/api/proxies/check-batch/status");
+}
+
+export function checkOne(id: string) {
+  return post<{ ok?: boolean; latency_ms?: number; exit_ip?: string; country?: string; error?: string }>(
+    `/api/proxies/${encodeURIComponent(id)}/check`
+  );
+}
+
+export function clearProxies(onlyFailed: boolean) {
+  return post<{ removed: number }>("/api/proxies/clear", { only_failed: onlyFailed });
+}
+
+export function removeProxy(id: string) {
+  return del<{ deleted: boolean }>(`/api/proxies/${encodeURIComponent(id)}`);
+}
+
+export function appVersion() {
+  return get<AppVersionPayload>("/api/system/app/version");
+}
+
+export function checkAppUpdate() {
+  return post<AppVersionPayload>("/api/system/app/check-update");
+}
+
+export function applyUpdate(force = false) {
+  return post<{ started?: boolean; message?: string }>("/api/system/app/update", { force });
+}
+
+export function rollback(force = false) {
+  return post<{ started?: boolean; message?: string }>("/api/system/app/rollback", { force });
+}
+
+export function changelog() {
+  return get<{ available?: boolean; content?: string; text?: string; current?: string }>("/api/system/changelog");
+}
+
+export function camoufoxStatus() {
+  return get<RuntimeStatus>("/api/system/camoufox/status");
+}
+
+export function camoufoxAction(action: "install" | "repair") {
+  return post<{ started?: boolean; message?: string }>(`/api/system/camoufox/${action}`);
+}
+
+export function reaStatus() {
+  return get<RuntimeStatus>("/api/system/rea/status");
+}
+
+export function reaAction(action: "install" | "repair") {
+  return post<{ started?: boolean; message?: string }>(`/api/system/rea/${action}`);
+}
+
+export function reaLog() {
+  return get<{ log?: string[]; phase?: string; message?: string }>("/api/system/rea/log");
+}
+
+export async function loadSessions(): Promise<{ sessions: AuthSession[]; currentId: string }> {
+  const data = await get<{ sessions?: AuthSession[]; current_id?: string }>("/api/auth/sessions");
+  return { sessions: data.sessions ?? [], currentId: data.current_id ?? "" };
+}
+
+export function revokeSession(sessionId: string) {
+  return post<{ revoked: number }>("/api/auth/sessions/revoke", { session_id: sessionId });
+}
+
+export function revokeOthers() {
+  return post<{ revoked: number }>("/api/auth/sessions/revoke-others");
+}
+
+export function changePassword(oldPassword: string, newPassword: string) {
+  return post<{ ok: boolean }>("/api/auth/password", {
+    old_password: oldPassword,
+    new_password: newPassword,
+  });
+}
+
