@@ -1,0 +1,74 @@
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+const isDemo = process.env.VITE_DEMO === "1";
+const baseOverride = process.env.VITE_BASE;
+
+/**
+ * `web/app.js` 是 v1.3.x 静态前端的唯一入口；旧容器的 app_updater 会强校验它。
+ * React 迁移后真正的入口是 assets/main-*.js，所以每次构建都重新生成一个
+ * 转发用的兼容入口，指向本次产出的真实 chunk（不写死 hash）。
+ */
+function legacyEntryPlugin(): import("vite").Plugin {
+  let entryFile = "";
+  return {
+    name: "jinghong-legacy-entry",
+    apply: "build",
+    generateBundle(_options, bundle) {
+      // 多页构建有两个 entry（main / login），旧入口必须转发到主应用那一个。
+      const entry = Object.values(bundle).find(
+        (chunk) =>
+          chunk.type === "chunk" &&
+          chunk.isEntry &&
+          (chunk.name === "index" || /(^|\/)main-/.test(chunk.fileName))
+      );
+      if (entry && entry.type === "chunk") entryFile = entry.fileName;
+    },
+    writeBundle(options) {
+      if (!entryFile) return;
+      const dir = options.dir ?? path.resolve(root, "../web");
+      const body = [
+        "// 兼容入口：旧版 app_updater 强校验 web/app.js 存在。",
+        "// 真实入口是 React bundle，这里按构建结果转发，避免写死 hash。",
+        `import("./${entryFile}").catch(function (err) {`,
+        '  console.error("[jinghong] legacy app.js entry failed", err);',
+        "});",
+        "",
+      ].join("\n");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "app.js"), body, "utf-8");
+    },
+  };
+}
+
+export default defineConfig({
+  plugins: [react(), tailwindcss(), legacyEntryPlugin()],
+  base: baseOverride ?? (isDemo ? "./" : "/static/"),
+  resolve: { alias: { "@": path.resolve(root, "src") } },
+  build: {
+    outDir: isDemo ? "../site" : "../web",
+    emptyOutDir: true,
+    assetsDir: "assets",
+    sourcemap: false,
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      input: {
+        main: path.resolve(root, "index.html"),
+        login: path.resolve(root, "login.html"),
+      },
+      output: {
+        manualChunks(id: string) {
+          if (!id.includes("node_modules")) return undefined;
+          if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+          return undefined;
+        },
+      },
+    },
+  },
+  define: { __DEMO__: JSON.stringify(isDemo) },
+});

@@ -19,6 +19,15 @@ tests/test_workbench_core.py
 
 # Generated demo site (built by tools/build_demo.py; deployed from CI, not committed)
 site/
+
+# Frontend toolchain: sources live in frontend/, the built artifact is committed to web/
+frontend/node_modules/
+frontend/.vite/
+web-next/
+web-next-demo/
+
+# Local pre-migration snapshot of web/ (never publish)
+.backup-web-*/
 # Local headless-browser scratch from tools/demo/drive.js
 .chrome-profile/
 .shot*.png

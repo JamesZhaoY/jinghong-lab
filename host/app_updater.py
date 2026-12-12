@@ -49,10 +49,28 @@ _REQUIRED_RUNTIME_FILES = (
     "VERSION",
     "host/app.py",
     "web/index.html",
-    "web/app.js",
     "gateway/app.py",
     "sandbox/server.py",
 )
+
+# `web/app.js` 是 v1.3.x 静态前端的入口。React 迁移后入口变成 `web/assets/main-*.js`，
+# 但旧容器上的本文件仍会校验 `web/app.js`，所以新产物必须保留一个可加载的兼容入口，
+# 同时新版校验器改为「入口 HTML 存在 + 其引用的资源全部存在」。
+_LEGACY_APP_JS = "web/app.js"
+
+
+def _missing_web_assets(dest_root: Path) -> list[str]:
+    """index.html 里以 /static/ 引用的资源必须全部随包发布。"""
+    index = dest_root / "web" / "index.html"
+    if not index.is_file():
+        return ["web/index.html"]
+    html = index.read_text(encoding="utf-8", errors="ignore")
+    missing: list[str] = []
+    for ref in re.findall(r'(?:src|href)="(/static/[^"]+)"', html):
+        rel = ref.removeprefix("/static/").split("?")[0]
+        if not (dest_root / "web" / rel).is_file():
+            missing.append(f"web/{rel}")
+    return missing
 
 _ALLOWED_EXTRACT_PREFIXES = ("host/", "web/", "gateway/", "sandbox/", "docker/")
 _ALLOWED_EXTRACT_EXACT = {"VERSION", "compose.yaml", "CHANGELOG.md"}
@@ -221,6 +239,9 @@ def extract_release_tarball(tar_bytes: bytes, dest_dir: Path) -> Path:
     missing = [rel for rel in _REQUIRED_RUNTIME_FILES if not (dest_root / rel).is_file()]
     if missing:
         raise ValueError(f"发布包缺少核心文件：{', '.join(missing)}")
+    missing_assets = _missing_web_assets(dest_root)
+    if missing_assets:
+        raise ValueError(f"发布包缺少前端资源：{', '.join(missing_assets[:5])}")
 
     return dest_root
 

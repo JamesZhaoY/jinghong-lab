@@ -23,7 +23,7 @@ from .llm_gateway import UnifiedLLMGateway
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from . import password_gen
-from .state_db import HostStateStore
+from .state_db import HostStateStore, mask_secret
 from .failure_guard import RepeatFailureGuard
 from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
 from .task_validation import build_validation_report
@@ -291,6 +291,62 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "vault_propose_credential",
+            "description": (
+                "Submit a credential for the user's vault. This only creates a pending proposal: writing to the "
+                "vault requires the user's review and approval in the 待审核 page, and the agent can never write "
+                "an entry directly. The secret is stored encrypted with the proposal and is never read back; do "
+                "not attempt to retrieve it. Put only non-secret metadata (email, username, key name) in `account`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "site": {"type": "string", "description": "Target site, e.g. 'northstar.example'."},
+                    "kind": {"type": "string", "enum": ["account", "api_key", "token", "cookie"]},
+                    "label": {"type": "string", "description": "Entry name shown to the user, e.g. '管理员账号'."},
+                    "account": {"type": "string", "description": "Email/username/key name. NOT the secret itself."},
+                    "secret": {"type": "string", "description": "The secret value (password/token). Encrypted at rest, never returned."},
+                    "note": {"type": "string", "description": "Optional usage note for the reviewer."},
+                },
+                "required": ["site", "kind", "label", "account", "secret"],
+            },
+        },
+        {
+            "name": "document_propose_archive",
+            "description": (
+                "Propose a research document for the archive. This only creates a pending proposal: archiving "
+                "requires the user's review and approval, and the agent can never write a document directly. "
+                "The content is scanned for inline secrets (password/api_key/secret/token/cookie); if a secret is "
+                "found the call fails and you must reference a vault record id (cred_xxx) instead of the value."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "site": {"type": "string", "description": "Target site this document belongs to."},
+                    "title": {"type": "string"},
+                    "summary": {"type": "string", "description": "One or two sentence abstract."},
+                    "body_md": {"type": "string", "description": "Full Markdown body. No secrets — reference cred_xxx ids."},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                },
+                "required": ["site", "title", "body_md"],
+            },
+        },
+        {
+            "name": "vault_search",
+            "description": (
+                "Search vault entries to check whether a credential already exists. Returns metadata only "
+                "(site/kind/label/masked account/status); secrets are never returned and cannot be read by the agent."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "site": {"type": "string", "description": "Optional site filter."},
+                    "query": {"type": "string", "description": "Optional keyword over label/account."},
+                },
+            },
+        },
+        {
             "name": "rea_analyze_js_bundle",
             "description": "Run REA `analyze_javascript_application` (summary-first) on a captured `web_bundle` directory or `.asar` inside `/sandbox` to recover module graph, API endpoints, and features.",
             "parameters": {
@@ -481,6 +537,14 @@ _TITLE_LABEL_PREFIX_RE = re.compile(
     r"^(?:(?:默认|推荐|建议|会话)?标题|名称|title|name)\s*[:：\-—]\s*",
     re.IGNORECASE,
 )
+
+# Inline secrets in a proposed document (password=..., api_key: ..., token=...) must never be
+# archived: the proposal is rejected and the agent has to reference a vault record id instead.
+_ARCHIVE_SECRET_SCAN_RE = re.compile(
+    r"(?i)(password|passwd|api[_-]?key|secret|token|cookie)\s*[:=]\s*\S{6,}"
+)
+_VAULT_ENTRY_KINDS = ("account", "api_key", "token", "cookie")
+_DOC_CONFIDENCE_LEVELS = ("low", "medium", "high")
 
 
 def _trim_display_width(text: str, max_units: int = 34) -> str:
@@ -2440,6 +2504,146 @@ class AgentOrchestrator:
                 )
             except (KeyError, ValueError) as exc:
                 return {"error": str(exc)}
+
+        if name == "vault_propose_credential":
+            site = str(args.get("site") or "").strip()
+            kind = str(args.get("kind") or "account").strip().lower()
+            label = str(args.get("label") or "").strip()
+            account = str(args.get("account") or "").strip()
+            secret = str(args.get("secret") or "")
+            note = str(args.get("note") or "").strip()
+            if kind not in _VAULT_ENTRY_KINDS:
+                return {"error": f"kind 必须是 {'/'.join(_VAULT_ENTRY_KINDS)} 之一。"}
+            if not site or not label or not account:
+                return {"error": "site、label、account 均不能为空。"}
+            if not secret:
+                return {"error": "secret 不能为空；请提供需要保存的凭据值。"}
+            try:
+                proposal = await asyncio.to_thread(
+                    self.store.create_proposal,
+                    kind="credential",
+                    title=f"{site} · {label}"[:200],
+                    site=site,
+                    summary=f"{kind} 凭据待审核：{account}"[:500],
+                    payload={
+                        "site": site,
+                        "kind": kind,
+                        "label": label,
+                        "account": account,
+                        "note": note[:2000],
+                        "account_masked": mask_secret(account),
+                    },
+                    secret=secret,
+                    agent_label=str(run.title or "Agent")[:120],
+                    run_id=run.run_id,
+                )
+            except (ValueError, KeyError) as exc:
+                return {"error": str(exc)}
+            self._record_event(
+                run,
+                "vault_proposal_created",
+                {"proposal_id": proposal.get("id", ""), "site": site, "kind": kind},
+            )
+            return {
+                "ok": True,
+                "proposal_id": proposal.get("id", ""),
+                "status": proposal.get("status", "pending"),
+                "kind": "credential",
+                "site": site,
+                "label": label,
+                "account_masked": mask_secret(account),
+                "next": "等待用户在「待审核」中批准后才会写入保险库。",
+            }
+
+        if name == "document_propose_archive":
+            site = str(args.get("site") or "").strip()
+            title = str(args.get("title") or "").strip()
+            summary = str(args.get("summary") or "").strip()
+            body_md = str(args.get("body_md") or "")
+            raw_tags = args.get("tags") if isinstance(args.get("tags"), list) else []
+            tags = [str(item).strip()[:40] for item in raw_tags[:20] if str(item).strip()]
+            confidence = str(args.get("confidence") or "medium").strip().lower()
+            if confidence not in _DOC_CONFIDENCE_LEVELS:
+                confidence = "medium"
+            if not site or not title:
+                return {"error": "site、title 不能为空。"}
+            if not body_md.strip():
+                return {"error": "body_md 不能为空；长文档请用 sandbox_fs 写入文件后分块提交。"}
+            scan_hit = _ARCHIVE_SECRET_SCAN_RE.search("\n".join((title, summary, body_md)))
+            if scan_hit:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"敏感扫描命中（{scan_hit.group(1)} 后跟赋值），文档不能包含明文凭据。"
+                        "请删除该片段并改为引用保险库记录 ID（形如 cred_xxx），"
+                        "或用 vault_propose_credential 先提交待审核。"
+                    ),
+                    "error_kind": "secret_detected",
+                }
+            try:
+                proposal = await asyncio.to_thread(
+                    self.store.create_proposal,
+                    kind="document",
+                    title=title[:200],
+                    site=site,
+                    summary=summary[:1000],
+                    payload={
+                        "site": site,
+                        "title": title[:200],
+                        "summary": summary[:1000],
+                        "body_md": body_md,
+                        "tags": tags,
+                        "confidence": confidence,
+                        "source_run_id": run.run_id,
+                    },
+                    run_id=run.run_id,
+                )
+            except (ValueError, KeyError) as exc:
+                return {"error": str(exc)}
+            self._record_event(
+                run,
+                "document_proposal_created",
+                {"proposal_id": proposal.get("id", ""), "site": site, "title": title[:120]},
+            )
+            return {
+                "ok": True,
+                "proposal_id": proposal.get("id", ""),
+                "status": proposal.get("status", "pending"),
+                "kind": "document",
+                "site": site,
+                "title": title[:200],
+                "tags": tags,
+                "confidence": confidence,
+                "body_chars": len(body_md),
+                "next": "等待用户在「待审核」中批准后才会归档。",
+            }
+
+        if name == "vault_search":
+            site = str(args.get("site") or "").strip()
+            query = str(args.get("query") or "").strip()
+            try:
+                rows = await asyncio.to_thread(
+                    self.store.list_vault_entries, site=site, query=query
+                )
+            except (ValueError, KeyError) as exc:
+                return {"error": str(exc)}
+            entries = [
+                {
+                    "id": str(row.get("id") or ""),
+                    "site": str(row.get("site") or ""),
+                    "kind": str(row.get("kind") or ""),
+                    "label": str(row.get("label") or ""),
+                    "account": mask_secret(str(row.get("account") or "")),
+                    "status": str(row.get("status") or ""),
+                }
+                for row in rows[:50]
+            ]
+            return {
+                "ok": True,
+                "count": len(rows),
+                "entries": entries,
+                "note": "仅返回元数据；保险库密钥无法被 Agent 读取。",
+            }
 
         if name == "task_checkpoint":
             checkpoint = {

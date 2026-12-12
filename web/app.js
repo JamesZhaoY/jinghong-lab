@@ -1,9 +1,5 @@
-// Entry point: load shared core first, then feature modules in their original
-// top-level order. init.js must stay last — it performs all DOM event wiring.
-import "./js/core.js";
-import "./js/shell.js";
-import "./js/settings.js";
-import "./js/chat.js";
-import "./js/sessions.js";
-import "./js/workspace.js";
-import "./js/init.js";
+// 兼容入口：旧版 app_updater 强校验 web/app.js 存在。
+// 真实入口是 React bundle，这里按构建结果转发，避免写死 hash。
+import("./assets/main-NCkfZPrp.js").catch(function (err) {
+  console.error("[jinghong] legacy app.js entry failed", err);
+});

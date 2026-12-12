@@ -1,0 +1,457 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, FilePlus2, Pencil, RefreshCw, Search, Trash2 } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
+import type { DocEntry } from "@/lib/types";
+import { fmtDay } from "@/lib/format";
+import { toast } from "@/stores/toast";
+import { Button, EmptyState, IconButton, Input, Pill, Textarea } from "@/components/ui/primitives";
+import { Dialog, useConfirm } from "@/components/ui/Dialog";
+import { siteInitial } from "@/vault/vaultMeta";
+
+interface DocSite {
+  site: string;
+  count: number;
+}
+
+interface EditorState {
+  id: string;
+  site: string;
+  title: string;
+  summary: string;
+  body_md: string;
+  tags: string;
+  confidence: "low" | "medium" | "high";
+}
+
+const CONFIDENCE_LABEL: Record<string, string> = { low: "低", medium: "中", high: "高" };
+const CONFIDENCE_TONE: Record<string, "idle" | "ok" | "warn"> = { low: "idle", medium: "warn", high: "ok" };
+
+const emptyEditor = (): EditorState => ({
+  id: "",
+  site: "",
+  title: "",
+  summary: "",
+  body_md: "",
+  tags: "",
+  confidence: "medium",
+});
+
+export function DocsView() {
+  const [docs, setDocs] = useState<DocEntry[]>([]);
+  const [sites, setSites] = useState<DocSite[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [detail, setDetail] = useState<DocEntry | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
+  const [siteFilter, setSiteFilter] = useState("");
+  const [siteQuery, setSiteQuery] = useState("");
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [saving, setSaving] = useState(false);
+  const reqSeq = useRef(0);
+  const { confirm, confirmNode } = useConfirm();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const params = new URLSearchParams();
+      if (siteFilter) params.set("site", siteFilter);
+      if (query.trim()) params.set("q", query.trim());
+      const qs = params.toString();
+      const data = await get<{ documents?: DocEntry[]; sites?: DocSite[] }>(
+        `/api/documents${qs ? `?${qs}` : ""}`
+      );
+      const list = listOf<DocEntry>(data, ["documents", "items"]);
+      setDocs(list);
+      setSites(listOf<DocSite>(data, ["sites"]) || []);
+      setSelectedId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id ?? ""));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "文档列表读取失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [query, siteFilter]);
+
+  useEffect(() => {
+    const t = window.setTimeout(load, query ? 220 : 0);
+    return () => window.clearTimeout(t);
+  }, [load, query]);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setDetail(null);
+      return;
+    }
+    const seq = ++reqSeq.current;
+    setDetailLoading(true);
+    get<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(selectedId)}`)
+      .then((data) => {
+        if (seq === reqSeq.current) setDetail(data?.document ?? null);
+      })
+      .catch((err) => {
+        if (seq === reqSeq.current) toast(err instanceof ApiError ? err.detail : "文档读取失败", true);
+      })
+      .finally(() => {
+        if (seq === reqSeq.current) setDetailLoading(false);
+      });
+  }, [selectedId]);
+
+  const filteredSites = useMemo(() => {
+    const q = siteQuery.trim().toLowerCase();
+    return q ? sites.filter((s) => s.site.toLowerCase().includes(q)) : sites;
+  }, [sites, siteQuery]);
+
+  const total = useMemo(() => sites.reduce((sum, s) => sum + (s.count ?? 0), 0), [sites]);
+
+  const createFromTemplate = async () => {
+    try {
+      const data = await get<{ template?: string }>("/api/documents/template");
+      setEditor({ ...emptyEditor(), site: siteFilter, body_md: String(data?.template ?? "") });
+    } catch {
+      setEditor(emptyEditor());
+    }
+  };
+
+  const openEdit = () => {
+    if (!detail) return;
+    setEditor({
+      id: detail.id,
+      site: detail.site || "",
+      title: detail.title || "",
+      summary: detail.summary || "",
+      body_md: detail.body_md || "",
+      tags: (detail.tags ?? []).join(", "),
+      confidence: (["low", "medium", "high"].includes(detail.confidence) ? detail.confidence : "medium") as
+        | "low"
+        | "medium"
+        | "high",
+    });
+  };
+
+  const save = async () => {
+    if (!editor) return;
+    if (!editor.title.trim()) return toast("请填写文档标题", true);
+    setSaving(true);
+    try {
+      const tags = editor.tags
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const body = {
+        site: editor.site.trim(),
+        title: editor.title.trim(),
+        summary: editor.summary.trim(),
+        body_md: editor.body_md,
+        tags,
+        confidence: editor.confidence,
+      };
+      if (editor.id) {
+        await patch(`/api/documents/${encodeURIComponent(editor.id)}`, body);
+        toast("文档已更新");
+        setEditor(null);
+        await load();
+        setSelectedId(editor.id);
+      } else {
+        const data = await post<{ document?: DocEntry }>("/api/documents", body);
+        toast("文档已创建");
+        setEditor(null);
+        await load();
+        if (data?.document?.id) setSelectedId(data.document.id);
+      }
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : "保存失败", true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!detail) return;
+    const ok = await confirm({
+      title: "删除这篇文档？",
+      text: `${detail.title}（v${detail.version}）将被永久删除，无法恢复。`,
+      okText: "删除",
+    });
+    if (!ok) return;
+    try {
+      await del(`/api/documents/${encodeURIComponent(detail.id)}`);
+      toast("已删除");
+      setSelectedId("");
+      setDetail(null);
+      await load();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : "删除失败", true);
+    }
+  };
+
+  const download = () => {
+    if (!detail) return;
+    const blob = new Blob([detail.body_md || ""], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(detail.title || "document").replace(/[\\/:*?"<>|]/g, "_")}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="grid min-h-0 flex-1 grid-cols-[196px_minmax(0,1fr)] max-[980px]:grid-cols-1">
+      <aside
+        className="flex min-h-0 flex-col gap-2 overflow-auto border-r border-line bg-panel p-2.5 max-[980px]:flex-row max-[980px]:overflow-x-auto max-[980px]:border-r-0 max-[980px]:border-b"
+        aria-label="文档站点"
+      >
+        <label className="flex h-[27px] items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
+          <Search size={13} strokeWidth={1.7} />
+          <input
+            className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
+            placeholder="搜索站点"
+            value={siteQuery}
+            onChange={(e) => setSiteQuery(e.target.value)}
+            aria-label="搜索文档站点"
+          />
+        </label>
+        <button
+          type="button"
+          onClick={() => setSiteFilter("")}
+          className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 ${siteFilter ? "" : "bg-accent/13"}`}
+        >
+          <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">全</span>
+          <span className="min-w-0 flex-1">
+            <b className="block truncate text-[11px] font-medium">全部文档</b>
+            <small className="text-[9.5px] text-tx3">{total || docs.length} 篇</small>
+          </span>
+        </button>
+        {filteredSites.map((s) => (
+          <button
+            key={s.site}
+            type="button"
+            onClick={() => setSiteFilter(s.site === siteFilter ? "" : s.site)}
+            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 ${siteFilter === s.site ? "bg-accent/13" : ""}`}
+            title={s.site || "未标站点"}
+          >
+            <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">
+              {siteInitial(s.site)}
+            </span>
+            <span className="min-w-0 flex-1">
+              <b className="block truncate text-[11px] font-medium">{s.site || "未标站点"}</b>
+              <small className="text-[9.5px] text-tx3">{s.count} 篇</small>
+            </span>
+          </button>
+        ))}
+      </aside>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4 max-[720px]:p-3">
+        <div className="flex flex-wrap items-end gap-2.5">
+          <div className="min-w-0">
+            <h2 className="text-[17px] font-semibold tracking-[-.01em]">文档管理</h2>
+            <p className="mt-0.5 text-[11px] text-tx3">站点研究结果统一为 Markdown，可引用保险库凭据。</p>
+          </div>
+          <span className="flex-1" />
+          <Button size="sm" onClick={createFromTemplate}>
+            <FilePlus2 size={13} strokeWidth={1.7} />
+            从模板新建
+          </Button>
+          <IconButton label="刷新文档列表" onClick={load}>
+            <RefreshCw size={14} strokeWidth={1.7} />
+          </IconButton>
+        </div>
+
+        {error && (
+          <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+            {error}
+            <button type="button" className="ml-2 underline" onClick={load}>
+              重试
+            </button>
+          </div>
+        )}
+
+        <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)] gap-3 max-[980px]:grid-cols-1">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel">
+            <div className="border-b border-line p-2">
+              <label className="flex h-[27px] items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
+                <Search size={13} strokeWidth={1.7} />
+                <input
+                  className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
+                  placeholder="搜索标题 / 摘要"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  aria-label="搜索文档"
+                />
+              </label>
+            </div>
+            <div className="min-h-0 flex-1 overflow-auto">
+              {loading && <p className="p-3 text-[11px] text-tx3">正在读取文档…</p>}
+              {!loading && !docs.length && (
+                <EmptyState title="还没有文档" desc="点击「从模板新建」开始记录站点研究结论。" />
+              )}
+              {docs.map((doc) => (
+                <button
+                  key={doc.id}
+                  type="button"
+                  onClick={() => setSelectedId(doc.id)}
+                  className={`block w-full border-b border-line px-2.5 py-2 text-left transition-colors hover:bg-accent/8 ${selectedId === doc.id ? "bg-accent/13" : ""}`}
+                >
+                  <span className="block truncate text-[11.5px] font-medium text-tx" title={doc.title}>
+                    {doc.title}
+                  </span>
+                  <span className="mt-0.5 flex items-center gap-1.5 text-[9.5px] text-tx3">
+                    <span className="truncate">{doc.site || "未标站点"}</span>
+                    <span>·</span>
+                    <span>v{doc.version}</span>
+                    <span className="ml-auto font-mono">{fmtDay(doc.updated_at)}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel">
+            {!detail && !detailLoading && (
+              <EmptyState title="选择左侧文档查看正文" desc="正文以本地安全渲染方式呈现，仅支持有限 Markdown 语法。" />
+            )}
+            {detailLoading && <p className="p-4 text-[11px] text-tx3">正在加载正文…</p>}
+            {detail && !detailLoading && (
+              <>
+                <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+                  <h3 className="min-w-0 flex-1 truncate text-[12.5px] font-semibold" title={detail.title}>
+                    {detail.title}
+                  </h3>
+                  <Pill tone="idle">v{detail.version}</Pill>
+                  <Pill tone={CONFIDENCE_TONE[detail.confidence] ?? "idle"}>
+                    置信度 {CONFIDENCE_LABEL[detail.confidence] ?? detail.confidence}
+                  </Pill>
+                  <IconButton label="编辑文档" onClick={openEdit}>
+                    <Pencil size={13} strokeWidth={1.7} />
+                  </IconButton>
+                  <IconButton label="下载 Markdown" onClick={download}>
+                    <Download size={13} strokeWidth={1.7} />
+                  </IconButton>
+                  <IconButton label="删除文档" onClick={remove} className="hover:bg-danger/12 hover:text-danger">
+                    <Trash2 size={13} strokeWidth={1.7} />
+                  </IconButton>
+                </div>
+                <div className="min-h-0 flex-1 overflow-auto">
+                  <article className="mx-auto w-full max-w-[780px] px-5 py-4 text-[12.5px] leading-[1.75] text-tx">
+                    <p className="mb-3 text-[10.5px] text-tx3">
+                      站点 <b className="text-tx2">{detail.site || "未标站点"}</b>
+                      {detail.source_run_id ? (
+                        <>
+                          {" · 来源 "}
+                          <span className="font-mono">{detail.source_run_id}</span>
+                        </>
+                      ) : null}
+                    </p>
+                    <div className="md-body">
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        components={{
+                          h1: (p) => <h1 className="mb-2 mt-4 border-b border-line pb-1 text-[16px] font-semibold" {...p} />,
+                          h2: (p) => <h2 className="mb-1.5 mt-4 text-[14px] font-semibold" {...p} />,
+                          h3: (p) => <h3 className="mb-1 mt-3 text-[12.5px] font-semibold" {...p} />,
+                          p: (p) => <p className="mb-2 leading-[1.75]" {...p} />,
+                          ul: (p) => <ul className="mb-2 ml-5 list-disc space-y-1" {...p} />,
+                          ol: (p) => <ol className="mb-2 ml-5 list-decimal space-y-1" {...p} />,
+                          blockquote: (p) => (
+                            <blockquote className="my-2 border-l-2 border-accent/30 pl-3 text-tx2" {...p} />
+                          ),
+                          code: (p) => (
+                            <code className="rounded bg-accent/10 px-1 py-px font-mono text-[11px]" {...p} />
+                          ),
+                          pre: (p) => (
+                            <pre
+                              className="my-2 overflow-auto rounded-md border border-line bg-bg p-2.5 font-mono text-[10.5px] leading-relaxed"
+                              {...p}
+                            />
+                          ),
+                          table: (p) => (
+                            <div className="my-2 overflow-auto">
+                              <table className="w-full border-collapse text-[11px]" {...p} />
+                            </div>
+                          ),
+                          th: (p) => <th className="border border-line bg-panel2 px-2 py-1 text-left font-semibold" {...p} />,
+                          td: (p) => <td className="border border-line px-2 py-1" {...p} />,
+                          a: (p) => <a className="text-accent underline" target="_blank" rel="noreferrer" {...p} />,
+                        }}
+                      >
+                        {detail.body_md || "_（正文为空）_"}
+                      </ReactMarkdown>
+                    </div>
+                  </article>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        <Dialog
+          open={Boolean(editor)}
+          onClose={() => (saving ? undefined : setEditor(null))}
+          title={editor?.id ? "编辑文档" : "新建文档"}
+          description="正文使用 Markdown；凭据请写引用名称，不要粘贴明文。"
+          width={720}
+          footer={
+            <>
+              <Button size="sm" onClick={() => setEditor(null)} disabled={saving}>
+                取消
+              </Button>
+              <Button size="sm" variant="primary" onClick={save} disabled={saving}>
+                {saving ? "保存中…" : "保存"}
+              </Button>
+            </>
+          }
+        >
+          {editor && (
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] text-tx3">站点</span>
+                <Input value={editor.site} onChange={(e) => setEditor({ ...editor, site: e.target.value })} placeholder="example.com" />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] text-tx3">置信度</span>
+                <select
+                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px]"
+                  value={editor.confidence}
+                  onChange={(e) =>
+                    setEditor({ ...editor, confidence: e.target.value as "low" | "medium" | "high" })
+                  }
+                >
+                  <option value="low">低</option>
+                  <option value="medium">中</option>
+                  <option value="high">高</option>
+                </select>
+              </label>
+              <label className="col-span-2 flex flex-col gap-1">
+                <span className="text-[10px] text-tx3">标题</span>
+                <Input value={editor.title} onChange={(e) => setEditor({ ...editor, title: e.target.value })} />
+              </label>
+              <label className="col-span-2 flex flex-col gap-1">
+                <span className="text-[10px] text-tx3">摘要</span>
+                <Input value={editor.summary} onChange={(e) => setEditor({ ...editor, summary: e.target.value })} />
+              </label>
+              <label className="col-span-2 flex flex-col gap-1">
+                <span className="text-[10px] text-tx3">标签（逗号分隔）</span>
+                <Input value={editor.tags} onChange={(e) => setEditor({ ...editor, tags: e.target.value })} placeholder="sign, har, register" />
+              </label>
+              <label className="col-span-2 flex flex-col gap-1">
+                <span className="text-[10px] text-tx3">正文（Markdown）</span>
+                <Textarea
+                  rows={14}
+                  className="font-mono text-[11px]"
+                  value={editor.body_md}
+                  onChange={(e) => setEditor({ ...editor, body_md: e.target.value })}
+                />
+              </label>
+            </div>
+          )}
+        </Dialog>
+
+        {confirmNode}
+      </div>
+    </div>
+  );
+}
